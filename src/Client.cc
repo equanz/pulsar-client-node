@@ -22,6 +22,7 @@
 #include "Consumer.h"
 #include "Producer.h"
 #include "Reader.h"
+#include "SchemaInfo.h"
 #include "ThreadSafeDeferred.h"
 #include <pulsar/AutoClusterFailover.h>
 #include <pulsar/Client.h>
@@ -32,6 +33,7 @@
 #include <pulsar/c/result.h>
 #include "pulsar/ClientConfiguration.h"
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -62,7 +64,8 @@ static const std::string CFG_LOG_LEVEL = "logLevel";
 static const std::string CFG_LISTENER_NAME = "listenerName";
 static const std::string CFG_CONNECTION_TIMEOUT = "connectionTimeoutMs";
 
-LogCallback *Client::logCallback = nullptr;
+std::shared_ptr<LogCallback> Client::logCallback;
+std::mutex Client::logMutex;
 
 struct _pulsar_client_configuration {
   pulsar::ClientConfiguration conf;
@@ -259,27 +262,34 @@ static std::unique_ptr<pulsar::ServiceInfoProvider> BuildServiceInfoProvider(
 void Client::SetLogHandler(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
   Napi::HandleScope scope(env);
-  Napi::Value jsFunction = info[0];
+  ConfigureLogHandler(info[0]);
+}
 
-  if (jsFunction.IsNull()) {
-    if (Client::logCallback != nullptr) {
-      Client::logCallback->callback.Release();
-      delete Client::logCallback;
-      Client::logCallback = nullptr;
-    }
-  } else if (jsFunction.IsFunction()) {
-    Napi::ThreadSafeFunction logFunction =
-        Napi::ThreadSafeFunction::New(env, jsFunction.As<Napi::Function>(), "Pulsar Logging", 0, 1);
-    logFunction.Unref(env);
-    if (Client::logCallback != nullptr) {
-      Client::logCallback->callback.Release();
-    } else {
-      Client::logCallback = new LogCallback();
-    }
-    Client::logCallback->callback = std::move(logFunction);
-  } else {
+void Client::ConfigureLogHandler(Napi::Value jsFunction) {
+  Napi::Env env = jsFunction.Env();
+  if (!jsFunction.IsNull() && !jsFunction.IsFunction()) {
     Napi::Error::New(env, "Client log handler must be a function or null").ThrowAsJavaScriptException();
+    return;
   }
+
+  std::shared_ptr<LogCallback> next;
+  if (jsFunction.IsFunction()) {
+    next = std::make_shared<LogCallback>();
+    next->callback = Napi::ThreadSafeFunction::New(env, jsFunction.As<Napi::Function>(), "Pulsar Logging", 0,
+                                                   1, [next](Napi::Env) {
+                                                     std::lock_guard<std::mutex> lock(logMutex);
+                                                     if (logCallback == next) {
+                                                       logCallback.reset();
+                                                     }
+                                                   });
+    next->callback.Unref(env);
+  }
+
+  std::lock_guard<std::mutex> lock(logMutex);
+  if (logCallback != nullptr) {
+    logCallback->callback.Release();
+  }
+  logCallback = std::move(next);
 }
 
 Napi::FunctionReference Client::constructor;
@@ -293,7 +303,7 @@ Napi::Object Client::Init(Napi::Env env, Napi::Object exports) {
        InstanceMethod("createProducer", &Client::CreateProducer),
        InstanceMethod("subscribe", &Client::Subscribe), InstanceMethod("createReader", &Client::CreateReader),
        InstanceMethod("getPartitionsForTopic", &Client::GetPartitionsForTopic),
-       InstanceMethod("close", &Client::Close)});
+       InstanceMethod("getSchemaInfo", &Client::GetSchemaInfo), InstanceMethod("close", &Client::Close)});
 
   constructor = Napi::Persistent(func);
   constructor.SuppressDestruct();
@@ -352,16 +362,7 @@ Client::Client(const Napi::CallbackInfo &info) : Napi::ObjectWrap<Client>(info) 
 
   // log config option should be deprecated in favour of static setLogHandler method
   if (clientConfig.Has(CFG_LOG) && clientConfig.Get(CFG_LOG).IsFunction()) {
-    Napi::ThreadSafeFunction logFunction = Napi::ThreadSafeFunction::New(
-        env, clientConfig.Get(CFG_LOG).As<Napi::Function>(), "Pulsar Logging", 0, 1);
-    logFunction.Unref(env);
-
-    if (Client::logCallback != nullptr) {
-      Client::logCallback->callback.Release();
-    } else {
-      Client::logCallback = new LogCallback();
-    }
-    Client::logCallback->callback = std::move(logFunction);
+    ConfigureLogHandler(clientConfig.Get(CFG_LOG));
   }
 
   if (clientConfig.Has(CFG_AUTH) && clientConfig.Get(CFG_AUTH).IsObject()) {
@@ -523,6 +524,43 @@ Napi::Value Client::GetPartitionsForTopic(const Napi::CallbackInfo &info) {
   return deferred->Promise();
 }
 
+Napi::Value Client::GetSchemaInfo(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  constexpr double maxSafeInteger = 9007199254740991;  // Number.MAX_SAFE_INTEGER
+  // Converting a fractional, negative, or non-finite number would silently fetch a different version.
+  bool validVersion = info.Length() >= 2 && info[1].IsNumber();
+  double version = validVersion ? info[1].As<Napi::Number>().DoubleValue() : 0;
+  validVersion = validVersion && version >= 0 && version <= maxSafeInteger && std::trunc(version) == version;
+  if (!info[0].IsString() || !validVersion) {
+    Napi::TypeError::New(env,
+                         "getSchemaInfo expects a topic (string) and a schema version (non-negative integer)")
+        .ThrowAsJavaScriptException();
+    return env.Null();
+  }
+  std::string topic = info[0].As<Napi::String>().Utf8Value();
+  auto deferred = ThreadSafeDeferred::New(env);
+
+  this->cClient.get()->client->getSchemaInfoAsync(
+      topic, static_cast<int64_t>(version),
+      [deferred](pulsar::Result result, const pulsar::SchemaInfo &schemaInfo) {
+        if (result != pulsar::ResultOk) {
+          deferred->Reject(std::string("Failed to get schema info: ") + pulsar::strResult(result));
+          return;
+        }
+        auto schemaTypeName = SchemaInfo::GetSchemaTypeName(schemaInfo.getSchemaType());
+        if (!schemaTypeName) {
+          deferred->Reject("Failed to get schema info: unsupported schema type " +
+                           std::to_string(static_cast<int>(schemaInfo.getSchemaType())));
+          return;
+        }
+        deferred->Resolve([schemaInfo, schemaTypeName](const Napi::Env env) {
+          return SchemaInfo::NewObject(env, *schemaTypeName, schemaInfo);
+        });
+      });
+
+  return deferred->Promise();
+}
+
 void LogMessageProxy(Napi::Env env, Napi::Function jsCallback, struct LogMessage *logMessage) {
   Napi::Number logLevel = Napi::Number::New(env, static_cast<double>(logMessage->level));
   Napi::String file = Napi::String::New(env, logMessage->file);
@@ -535,7 +573,10 @@ void LogMessageProxy(Napi::Env env, Napi::Function jsCallback, struct LogMessage
 
 void Client::LogMessage(pulsar_logger_level_t level, const char *file, int line, const char *message,
                         void *ctx) {
-  LogCallback *logCallback = Client::logCallback;
+  // The logging TSFN uses maxQueueSize = 0, so BlockingCall does not wait
+  // for JS to drain the queue while logMutex is held.
+  std::lock_guard<std::mutex> lock(logMutex);
+  auto logCallback = Client::logCallback;
 
   if (logCallback == nullptr) {
     return;
@@ -547,8 +588,13 @@ void Client::LogMessage(pulsar_logger_level_t level, const char *file, int line,
 
   struct LogMessage *logMessage = new struct LogMessage(level, std::string(file), line, std::string(message));
 
-  logCallback->callback.BlockingCall(logMessage, LogMessageProxy);
-  logCallback->callback.Release();
+  napi_status status = logCallback->callback.BlockingCall(logMessage, LogMessageProxy);
+  if (status != napi_ok) {
+    delete logMessage;
+  }
+  if (status != napi_closing) {
+    logCallback->callback.Release();
+  }
 }
 
 Napi::Value Client::Close(const Napi::CallbackInfo &info) {
